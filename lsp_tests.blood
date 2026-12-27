@@ -33,8 +33,8 @@ test "take_message frames Content-Length payloads across partial reads" {
 }
 
 test "understand decodes initialize, diagnostics, workspace edits, and configuration replies" {
-    let init = (try std.json.Value.parse(r#"{"id":1,"result":{"capabilities":{"textDocumentSync":{"change":2}}}}"#)).ok() ?? .Null
-    assert understand(init, .Some(.Initialize)) == .Some(.Ready { by_range: true })
+    let init = (try std.json.Value.parse(r#"{"id":1,"result":{"capabilities":{"textDocumentSync":{"change":2},"inlayHintProvider":true}}}"#)).ok() ?? .Null
+    assert understand(init, .Some(.Initialize)) == .Some(.Ready { by_range: true, inlay_hints: true })
 
     let diag = (try std.json.Value.parse(r#"{"method":"textDocument/publishDiagnostics","params":{"uri":"file:///x.go","diagnostics":[{"range":{"start":{"line":1,"character":2},"end":{"line":1,"character":5}},"severity":2,"message":"unused"}]}}"#)).ok() ?? .Null
     assert understand(diag, .None) == .Some(.Diagnosed { path: "/x.go", list: [Diagnostic { from: (1, 2), to: (1, 5), severity: .Warning, message: "unused" }] })
@@ -50,4 +50,21 @@ test "incremental_change builds exact middle and end-of-file line ranges" {
     let lines: Vec<str> = ["one", "TWO", "three"]
     assert incremental_change(lines, (2, 5), 1, 2, 2) == .Some(((1, 0), (2, 0), "TWO\n"))
     assert incremental_change(lines, (2, 5), 2, 3, 3) == .Some(((2, 0), (2, 5), "three"))
+}
+
+test "understand decodes inlay hints (string + label parts) and refresh requests" {
+    let raw = r#"{"id":9,"result":[{"position":{"line":2,"character":12},"label":"raises Bad","tooltip":"from parse()","paddingLeft":true},{"position":{"line":5,"character":8},"label":[{"value":": "},{"value":"i32"}],"kind":1,"paddingRight":true}]}"#
+    let v = (try std.json.Value.parse(raw)).ok() ?? .Null
+    let got = understand(v, .Some(.InlayHints { path: "/a.py", start_line: 0, end_line: 40 }))
+    assert got == .Some(.InlayHints {
+        path: "/a.py",
+        start_line: 0,
+        end_line: 40,
+        hints: [
+            InlayHint { line: 2, unit: 12, label: "raises Bad", tooltip: "from parse()", kind: 0, pad_left: true, pad_right: false },
+            InlayHint { line: 5, unit: 8, label: ": i32", tooltip: "", kind: 1, pad_left: false, pad_right: true },
+        ],
+    })
+    let refresh = (try std.json.Value.parse(r#"{"id":"hints","method":"workspace/inlayHint/refresh"}"#)).ok() ?? .Null
+    assert understand(refresh, .None) == .Some(.RefreshInlayHints(r#"{"jsonrpc":"2.0","id":"hints","result":null}"#))
 }

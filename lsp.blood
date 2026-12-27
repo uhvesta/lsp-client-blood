@@ -18,7 +18,20 @@ pub struct CompletionItem { pub label: str, pub detail: str = "", pub kind: Symb
 
 /// What an in-flight request asked, kept until its response arrives.
 @derive(Eq, Show)
-pub enum Asked { Initialize, Complete { path: str, at: Pos }, Define, Peek, CallRoot { path: str, at: Pos }, Calls { id: u64, incoming: bool }, Hover { path: str, at: Pos }, Declared { path: str, at: Pos }, Refer(str), Rename }
+pub enum Asked { Initialize, Complete { path: str, at: Pos }, Define, Peek, CallRoot { path: str, at: Pos }, Calls { id: u64, incoming: bool }, Hover { path: str, at: Pos }, Declared { path: str, at: Pos }, Refer(str), Rename, InlayHints { path: str, start_line: u64, end_line: u64 } }
+
+/// One inlay hint returned by `textDocument/inlayHint`, in `(line, utf16_col)` coordinates.
+@derive(Eq, Show)
+pub struct InlayHint {
+    pub line: u64
+    pub unit: u64
+    pub label: str
+    pub tooltip: str = ""
+    /// LSP InlayHintKind: 0 = unspecified (e.g. failure/error hints), 1 = Type, 2 = Parameter.
+    pub kind: u8 = 0
+    pub pad_left: bool = false
+    pub pad_right: bool = false
+}
 
 /// One item in a call hierarchy, along with the raw JSON payload to pass back for follow-up queries.
 @derive(Eq, Show)
@@ -39,7 +52,7 @@ pub struct Diagnostic { pub from: (u64, u64), pub to: (u64, u64), pub severity: 
 /// What a decoded message from a language server means to the caller.
 @derive(Eq, Show)
 pub enum Event {
-    Ready { by_range: bool }
+    Ready { by_range: bool, inlay_hints: bool }
     Unfit(str)
     Diagnosed { path: str, list: Vec<Diagnostic> }
     Completed { path: str, at: Pos, items: Vec<CompletionItem> }
@@ -52,6 +65,8 @@ pub enum Event {
     Hovered { path: str, at: Pos, text: str }
     Listed { name: str, places: Vec<Place> }
     Edits(Vec<FileEdit>)
+    InlayHints { path: str, start_line: u64, end_line: u64, hints: Vec<InlayHint> }
+    RefreshInlayHints(str)
     Refused(str)
     Reply(str)
 }
@@ -83,11 +98,15 @@ pub struct Client {
     priv ready: bool = false
     /// Whether the server advertises incremental range sync (`textDocumentSync.change == 2`).
     priv by_range: bool = false
+    /// Whether the server advertises `inlayHintProvider`.
+    priv inlay_hints: bool = false
 }
 
 pub fn Client.is_ready(s: Client) -> bool { s.ready }
 
 pub fn Client.by_range(s: Client) -> bool { s.by_range }
+
+pub fn Client.supports_inlay_hints(s: Client) -> bool { s.inlay_hints }
 
 /// Canonical key for a language server command, so languages sharing one server share one process.
 pub fn server_key(args: Vec<str>) -> str { std.text.join(args, "\0") }
@@ -212,11 +231,17 @@ pub fn take_message(mut inbox: std.bytes.Bytes) -> Option<str> {
 /// Starts a language server command for workspace `root`. `near` is an optional local URI prefix
 /// rewritten to `file:///` on the wire when talking to a remote server.
 pub fn Client.start(key: str, name: str, cmd: std.sys.Command, root: str, near: str) -> Client needs { std.sys.Process } fails { std.sys.IoError } {
+    Client.start_with_options(key, name, cmd, root, near, "")?
+}
+
+/// Starts a language server command with optional raw JSON `initializationOptions`.
+pub fn Client.start_with_options(key: str, name: str, cmd: std.sys.Command, root: str, near: str, init_options: str) -> Client needs { std.sys.Process } fails { std.sys.IoError } {
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true })?
     let s = Client { key: key.clone(), name: name.clone(), child, inbox: std.bytes.Bytes.new(), sent: Map.new(), near: near.clone() }
     let uri = quote(uri_of(root))
-    let caps = r#"{"textDocument":{"synchronization":{"didSave":true},"publishDiagnostics":{},"completion":{"completionItem":{"snippetSupport":false}},"definition":{},"references":{},"hover":{"contentFormat":["markdown","plaintext"]},"callHierarchy":{},"rename":{}},"workspace":{"workspaceEdit":{"documentChanges":true},"configuration":true,"workspaceFolders":true}}"#
-    let params = "{\"processId\":null,\"rootUri\":$uri,\"workspaceFolders\":[{\"uri\":$uri,\"name\":\"project\"}],\"capabilities\":$caps}"
+    let caps = r#"{"textDocument":{"synchronization":{"didSave":true},"publishDiagnostics":{},"completion":{"completionItem":{"snippetSupport":false}},"definition":{},"references":{},"hover":{"contentFormat":["markdown","plaintext"]},"callHierarchy":{},"rename":{},"inlayHint":{}},"workspace":{"workspaceEdit":{"documentChanges":true},"configuration":true,"workspaceFolders":true,"inlayHint":{"refreshSupport":true}}}"#
+    let opts = if init_options.is_empty() { "" } else { ",\"initializationOptions\":$init_options" }
+    let params = "{\"processId\":null,\"rootUri\":$uri,\"workspaceFolders\":[{\"uri\":$uri,\"name\":\"project\"}],\"capabilities\":$caps$opts}"
     let id = s.ask(.Initialize)
     s.write("{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"initialize\",\"params\":$params}")
     s
@@ -367,6 +392,19 @@ pub fn Client.refer(mut s: Client, name: str, path: str, line: u64, unit: u64) {
 
 pub fn Client.rename(mut s: Client, path: str, line: u64, unit: u64, to: str) { s.about(.Rename, "rename", path, line, unit, ",\"newName\":${quote(to)}") }
 
+/// Requests inlay hints for lines `start_line..end_line` of `path` (when supported by the server).
+pub fn Client.inlay_hints(mut s: Client, path: str, start_line: u64, end_line: u64) {
+    if s.ready && !s.inlay_hints { return }
+    s.waiting.retain { w => !(w.1 is .InlayHints { path: p, .. } && p == path) }
+    let id = s.ask(.InlayHints { path: path.clone(), start_line, end_line })
+    s.post("{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"textDocument/inlayHint\",\"params\":{\"textDocument\":{\"uri\":${quote(uri_of(path))}},\"range\":{\"start\":{\"line\":$start_line,\"character\":0},\"end\":{\"line\":$end_line,\"character\":0}}}}")
+}
+
+/// Sends a `workspace/didChangeConfiguration` notification with a raw JSON `settings` object.
+pub fn Client.did_change_config(mut s: Client, settings_json: str) {
+    s.post("{\"jsonrpc\":\"2.0\",\"method\":\"workspace/didChangeConfiguration\",\"params\":{\"settings\":$settings_json}}")
+}
+
 /// Non-blocking poll of stdout; pushes decoded [[Event]]s into `heard`. Returns `false` if the server exited.
 pub fn Client.poll(mut s: Client, mut heard: Vec<Event>) -> bool {
     loop {
@@ -390,15 +428,20 @@ pub fn Client.poll(mut s: Client, mut heard: Vec<Event>) -> bool {
         }
         if understand(v, asked) is .Some(h) {
             match h {
-                .Ready { by_range } => {
+                .Ready { by_range, inlay_hints } => {
                     s.ready = true
                     s.by_range = by_range
+                    s.inlay_hints = inlay_hints
                     s.write("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}")
                     let files = std.mem.replace(mut s.unsent, [])
                     for (path, lsp_id, text) in files { s.sync(lsp_id, path, text) }
                     for i in 0..s.held.len() { s.write(s.held[i].clone()) }
                     s.held.clear()
-                    heard.push(.Ready { by_range })
+                    heard.push(.Ready { by_range, inlay_hints })
+                }
+                .RefreshInlayHints(body) => {
+                    if !body.is_empty() { s.write(body) }
+                    heard.push(.RefreshInlayHints(""))
                 }
                 .Reply(body) => s.write(body)
                 _ => heard.push(h.clone())
@@ -434,6 +477,9 @@ pub fn understand(v: std.json.Value, asked: Option<Asked>) -> Option<Event> {
     let method = field_str(v, "method")
     if !method.is_empty() {
         if v.get_view("id") is .Some(id) {
+            if method == "workspace/inlayHint/refresh" {
+                return .Some(.RefreshInlayHints("{\"jsonrpc\":\"2.0\",\"id\":${id.encode()},\"result\":null}"))
+            }
             let result = if method == "workspace/configuration" {
                 let n: u64 = match v.get_view("params") { .Some(p) => match p.get_view("items") { .Some(l) => l.len(), .None => 1 }, .None => 1 }
                 let nulls: Vec<str> = Vec.filled(n, "null")
@@ -465,7 +511,17 @@ pub fn understand(v: std.json.Value, asked: Option<Asked>) -> Option<Event> {
             }
             .None => 0
         }
-        return .Some(.Ready { by_range: kind == 2 })
+        let inlay_hints = match v.get_view("result") {
+            .Some(r) => match r.get_view("capabilities") {
+                .Some(c) => match c.get_view("inlayHintProvider") {
+                    .Some(x) => match x.as_bool() { .Some(b) => b, .None => !(x is .Null) }
+                    .None => false
+                }
+                .None => false
+            }
+            .None => false
+        }
+        return .Some(.Ready { by_range: kind == 2, inlay_hints })
     }
     if v.get_view("error") is .Some(e) && what is .Rename { return .Some(.Refused(field_str(e, "message"))) }
     let .Some(result) = v.get_view("result") else { return if what is .CallRoot { .. } { .Some(.NoCalls) } else if what is .Define { .Some(.Defined([])) } else { .None } }
@@ -506,8 +562,55 @@ pub fn understand(v: std.json.Value, asked: Option<Asked>) -> Option<Event> {
         }
         .Refer(name) => .Some(.Listed { name: name.clone(), places: places_in(result) })
         .Rename => .Some(.Edits(edits_of(result)))
+        .InlayHints { path, start_line, end_line } => {
+            let hints: Vec<InlayHint> = []
+            if result.is_array() {
+                for i in 0..lesser(result.len(), 2000) {
+                    if result.at_view(i) is .Some(it) && read_inlay_hint(it) is .Some(h) { hints.push(move h) }
+                }
+            }
+            .Some(.InlayHints { path: path.clone(), start_line, end_line, hints })
+        }
         .Initialize => .None
     }
+}
+
+priv fn field_bool(v: std.json.Value, key: str) -> bool { match v.get_view(key) { .Some(x) => x.as_bool() ?? false, .None => false } }
+
+priv fn read_inlay_hint(v: std.json.Value) -> Option<InlayHint> {
+    let .Some(pos) = v.get_view("position") else { return .None }
+    let label = match v.get_view("label") {
+        .Some(l) => match l.as_str() {
+            .Some(s) => s.clone()
+            .None => if l.is_array() {
+                let parts: Vec<str> = []
+                for i in 0..l.len() {
+                    if l.at_view(i) is .Some(part) {
+                        let s = field_str(part, "value")
+                        if !s.is_empty() { parts.push(s) }
+                    }
+                }
+                std.text.join(parts, "")
+            } else { "" }
+        }
+        .None => ""
+    }
+    if label.trim().is_empty() { return .None }
+    let tooltip = match v.get_view("tooltip") {
+        .Some(t) => match t.as_str() { .Some(s) => s.clone(), .None => field_str(t, "value") }
+        .None => ""
+    }
+    let kind_n = field_u64(v, "kind")
+    let kind: u8 = if kind_n > 255 { 0 } else { kind_n.to_u8() }
+    .Some(InlayHint {
+        line: field_u64(pos, "line"),
+        unit: field_u64(pos, "character"),
+        label,
+        tooltip,
+        kind,
+        pad_left: field_bool(v, "paddingLeft"),
+        pad_right: field_bool(v, "paddingRight"),
+    })
 }
 
 priv fn call_item(v: std.json.Value) -> Option<CallItem> {
