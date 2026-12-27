@@ -1,0 +1,10 @@
+/// `lsp`: fast, zero-dependency Language Server Protocol client for Blood.
+///
+/// Supports JSON-RPC Content-Length framing, incremental `textDocument/didChange` range sync,
+/// fast ASCII/UTF-16 coordinate conversion, diagnostics, completion, go-to-definition, hover,
+/// references, call hierarchy, and workspace rename.
+Package {
+    name: "lsp"
+    version: "0.1.0"
+    caps: [.Process]
+}

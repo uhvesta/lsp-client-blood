@@ -1,0 +1,53 @@
+namespace lsp
+
+test "URI encode/decode handles spaces and percent-encoding" {
+    let p = "/Users/dev/my project/café.blood"
+    let u = uri_of(p)
+    assert u.starts_with("file:///Users/dev/my%20project/")
+    assert path_of(u) == .Some(p)
+    assert path_of("https://example.com/a") is .None
+}
+
+test "to_utf16 and from_utf16 round-trip across ASCII, accented, CJK, and emoji" {
+    let line = "a😀b"
+    assert to_utf16(line, line.len()) == 4
+    assert from_utf16(line, 3) == 5
+    assert from_utf16(line, 99) == line.len()
+    for s in ["plain ascii 123", "café", "日本語", "a😀b🚀c", "\tindented é 😀 end"] {
+        for i in 0..s.len() + 1 {
+            if s.is_char_boundary(i) {
+                assert from_utf16(s, to_utf16(s, i)) == i
+            }
+        }
+    }
+}
+
+test "take_message frames Content-Length payloads across partial reads" {
+    let inbox = std.bytes.Bytes.new()
+    inbox.push_str("Content-Length: 14\r\n\r\n{\"hello\":")
+    assert take_message(mut inbox) is .None
+    inbox.push_str("true}Content-Length: 2\r\n\r\n{}")
+    assert take_message(mut inbox) == .Some("{\"hello\":true}")
+    assert take_message(mut inbox) == .Some("{}")
+    assert take_message(mut inbox) is .None
+}
+
+test "understand decodes initialize, diagnostics, workspace edits, and configuration replies" {
+    let init = (try std.json.Value.parse(r#"{"id":1,"result":{"capabilities":{"textDocumentSync":{"change":2}}}}"#)).ok() ?? .Null
+    assert understand(init, .Some(.Initialize)) == .Some(.Ready { by_range: true })
+
+    let diag = (try std.json.Value.parse(r#"{"method":"textDocument/publishDiagnostics","params":{"uri":"file:///x.go","diagnostics":[{"range":{"start":{"line":1,"character":2},"end":{"line":1,"character":5}},"severity":2,"message":"unused"}]}}"#)).ok() ?? .Null
+    assert understand(diag, .None) == .Some(.Diagnosed { path: "/x.go", list: [Diagnostic { from: (1, 2), to: (1, 5), severity: .Warning, message: "unused" }] })
+
+    let cfg = (try std.json.Value.parse(r#"{"id":7,"method":"workspace/configuration","params":{"items":[{},{}]}}"#)).ok() ?? .Null
+    assert understand(cfg, .None) == .Some(.Reply(r#"{"jsonrpc":"2.0","id":7,"result":[null,null]}"#))
+
+    let ren = (try std.json.Value.parse(r#"{"id":3,"result":{"changes":{"file:///x.go":[{"range":{"start":{"line":1,"character":2},"end":{"line":1,"character":5}},"newText":"new"}]}}}"#)).ok() ?? .Null
+    assert understand(ren, .Some(.Rename)) == .Some(.Edits([FileEdit { at: Place { path: "/x.go", from: (1, 2), to: (1, 5) }, text: "new" }]))
+}
+
+test "incremental_change builds exact middle and end-of-file line ranges" {
+    let lines: Vec<str> = ["one", "TWO", "three"]
+    assert incremental_change(lines, (2, 5), 1, 2, 2) == .Some(((1, 0), (2, 0), "TWO\n"))
+    assert incremental_change(lines, (2, 5), 2, 3, 3) == .Some(((2, 0), (2, 5), "three"))
+}
