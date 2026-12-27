@@ -46,7 +46,7 @@ pub enum Event {
     Defined(Vec<Place>)
     Declared { path: str, at: Pos, places: Vec<Place> }
     Peeked { path: str, line: u64, unit: u64 }
-    CallRoot(CallItem)
+    CallRoot(Box<CallItem>)
     NoCalls
     Called { id: u64, items: Vec<CallItem> }
     Hovered { path: str, at: Pos, text: str }
@@ -67,7 +67,6 @@ pub struct Client {
     pub key: str
     /// Short display name, such as `langserve` or `gopls`.
     pub name: str
-    pub alive: bool = true
     priv child: std.sys.IoChild
     /// Optional local URI prefix rewritten to `file:///` on the wire (for remote servers).
     priv near: str
@@ -76,13 +75,14 @@ pub struct Client {
     priv waiting: Vec<(u64, Asked)> = []
     /// Messages held until the server answers `initialize`.
     priv held: Vec<str> = []
-    priv ready: bool = false
-    /// Whether the server advertises incremental range sync (`textDocumentSync.change == 2`).
-    priv by_range: bool = false
     /// Files synced before the server finished `initialize`: `(path, lsp_id, text)`.
     priv unsent: Vec<(str, str, str)> = []
     /// Per-file sync state currently known to the server.
     priv sent: Map<str, Sent>
+    pub alive: bool = true
+    priv ready: bool = false
+    /// Whether the server advertises incremental range sync (`textDocumentSync.change == 2`).
+    priv by_range: bool = false
 }
 
 pub fn Client.is_ready(s: Client) -> bool { s.ready }
@@ -487,7 +487,7 @@ pub fn understand(v: std.json.Value, asked: Option<Asked>) -> Option<Event> {
         .Define => .Some(.Defined(places_in(result)))
         .Declared { path, at } => .Some(.Declared { path: path.clone(), at, places: places_in(result) })
         .CallRoot { .. } => {
-            if result.at_view(0) is .Some(x) && call_item(x) is .Some(item) { .Some(.CallRoot(item)) } else { .Some(.NoCalls) }
+            if result.at_view(0) is .Some(x) && call_item(x) is .Some(item) { .Some(.CallRoot(Box.new(move item))) } else { .Some(.NoCalls) }
         }
         .Calls { id, incoming } => {
             let items: Vec<CallItem> = []
