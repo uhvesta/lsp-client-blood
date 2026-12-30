@@ -68,3 +68,41 @@ test "understand decodes inlay hints (string + label parts) and refresh requests
     let refresh = (try std.json.Value.parse(r#"{"id":"hints","method":"workspace/inlayHint/refresh"}"#)).ok() ?? .Null
     assert understand(refresh, .None) == .Some(.RefreshInlayHints(r#"{"jsonrpc":"2.0","id":"hints","result":null}"#))
 }
+
+test "understand replies to window/workDoneProgress/create and decodes $/progress notifications" {
+    let create = (try std.json.Value.parse(r#"{"id":42,"method":"window/workDoneProgress/create","params":{"token":"index-1"}}"#)).ok() ?? .Null
+    assert understand(create, .None) == .Some(.Reply(r#"{"jsonrpc":"2.0","id":42,"result":null}"#))
+
+    let begin = (try std.json.Value.parse(r#"{"method":"$/progress","params":{"token":"index-1","value":{"kind":"begin","title":"Indexing","message":"Scanning workspace","percentage":0}}}"#)).ok() ?? .Null
+    assert understand(begin, .None) == .Some(.Progress { token: "index-1", kind: .Begin, title: "Indexing", message: "Scanning workspace", percentage: .Some(0) })
+
+    let report = (try std.json.Value.parse(r#"{"method":"$/progress","params":{"token":7,"value":{"kind":"report","message":"42/100 files","percentage":42}}}"#)).ok() ?? .Null
+    assert understand(report, .None) == .Some(.Progress { token: "7", kind: .Report, title: "", message: "42/100 files", percentage: .Some(42) })
+
+    let end = (try std.json.Value.parse(r#"{"method":"$/progress","params":{"token":"index-1","value":{"kind":"end","message":"Done"}}}"#)).ok() ?? .Null
+    assert understand(end, .None) == .Some(.Progress { token: "index-1", kind: .End, title: "", message: "Done", percentage: .None })
+}
+
+test "understand decodes workspace/symbol responses including containerName and WorkspaceSymbol" {
+    let raw = r#"{"id":11,"result":[{"name":"parse_expr","kind":12,"containerName":"langserve@0.4.2","location":{"uri":"file:///src/parser.blood","range":{"start":{"line":10,"character":4},"end":{"line":10,"character":14}}}},{"name":"Config","kind":23,"containerName":"std@1.0.0","location":{"uri":"file:///src/config.blood"}}]}"#
+    let v = (try std.json.Value.parse(raw)).ok() ?? .Null
+    let got = understand(v, .Some(.WorkspaceSymbols("parse")))
+    assert got == .Some(.WorkspaceSymbols {
+        query: "parse",
+        symbols: [
+            WorkspaceSymbol { name: "parse_expr", kind: .Function, container_name: "langserve@0.4.2", uri: "file:///src/parser.blood", from: (10, 4), to: (10, 14) },
+            WorkspaceSymbol { name: "Config", kind: .Struct, container_name: "std@1.0.0", uri: "file:///src/config.blood", from: (0, 0), to: (0, 0) },
+        ],
+    })
+
+    let empty = (try std.json.Value.parse(r#"{"id":12,"result":null}"#)).ok() ?? .Null
+    assert understand(empty, .Some(.WorkspaceSymbols("none"))) == .Some(.WorkspaceSymbols { query: "none", symbols: [] })
+}
+
+test "understand decodes workspace/executeCommand results and errors" {
+    let ok = (try std.json.Value.parse(r#"{"id":15,"result":{"changed":3}}"#)).ok() ?? .Null
+    assert understand(ok, .Some(.ExecuteCommand("langserve.diff"))) == .Some(.CommandExecuted { command: "langserve.diff", result: r#"{"changed":3}"# })
+
+    let err = (try std.json.Value.parse(r#"{"id":16,"error":{"code":-32601,"message":"unknown command"}}"#)).ok() ?? .Null
+    assert understand(err, .Some(.ExecuteCommand("langserve.bad"))) == .Some(.Refused("unknown command"))
+}
