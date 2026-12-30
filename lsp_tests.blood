@@ -101,10 +101,13 @@ test "understand decodes workspace/symbol responses including containerName and 
 
 test "understand decodes workspace/executeCommand results and errors" {
     let ok = (try std.json.Value.parse(r#"{"id":15,"result":{"changed":3}}"#)).ok() ?? .Null
-    assert understand(ok, .Some(.ExecuteCommand("langserve.diff"))) == .Some(.CommandExecuted { command: "langserve.diff", result: r#"{"changed":3}"# })
+    assert understand(ok, .Some(.ExecuteCommand { command: "langserve.diff" })) == .Some(.CommandExecuted { command: "langserve.diff", arguments_json: "", result: r#"{"changed":3}"# })
+
+    let ok_args = (try std.json.Value.parse(r#"{"id":17,"result":{"passed":true}}"#)).ok() ?? .Null
+    assert understand(ok_args, .Some(.ExecuteCommand { command: "langserve.runTest", arguments_json: r#"["file:///a_test.go","TestA"]"# })) == .Some(.CommandExecuted { command: "langserve.runTest", arguments_json: r#"["file:///a_test.go","TestA"]"#, result: r#"{"passed":true}"# })
 
     let err = (try std.json.Value.parse(r#"{"id":16,"error":{"code":-32601,"message":"unknown command"}}"#)).ok() ?? .Null
-    assert understand(err, .Some(.ExecuteCommand("langserve.bad"))) == .Some(.Refused("unknown command"))
+    assert understand(err, .Some(.ExecuteCommand { command: "langserve.bad", arguments_json: r#"["TestB"]"# })) == .Some(.CommandRefused { command: "langserve.bad", arguments_json: r#"["TestB"]"#, reason: "unknown command" })
 }
 
 test "understand decodes textDocument/codeLens responses for test and benchmark lenses" {
@@ -138,4 +141,9 @@ test "encode_watched_files encodes Created/Changed/Deleted events and skips empt
     // Server dynamic registration for workspace/didChangeWatchedFiles receives a null result reply.
     let reg = (try std.json.Value.parse(r#"{"jsonrpc":"2.0","id":"watch","method":"client/registerCapability","params":{"registrations":[{"id":"watch","method":"workspace/didChangeWatchedFiles"}]}}"#)).ok() ?? .Null
     assert understand(reg, .None) == .Some(.Reply(r#"{"jsonrpc":"2.0","id":"watch","result":null}"#))
+}
+
+test "encode_did_close encodes POSIX paths and file URIs" {
+    assert encode_did_close("/Users/dev/my project/a.go") == r#"{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":"file:///Users/dev/my%20project/a.go"}}}"#
+    assert encode_did_close("file:///Users/dev/a.go") == r#"{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":"file:///Users/dev/a.go"}}}"#
 }
