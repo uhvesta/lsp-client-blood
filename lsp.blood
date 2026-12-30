@@ -31,9 +31,18 @@ pub struct WorkspaceSymbol {
     pub to: (u64, u64)
 }
 
+/// One code lens returned by `textDocument/codeLens`.
+@derive(Eq, Show)
+pub struct CodeLens {
+    pub line: u64
+    pub title: str
+    pub command: str
+    pub arguments_json: str = ""
+}
+
 /// What an in-flight request asked, kept until its response arrives.
 @derive(Eq, Show)
-pub enum Asked { Initialize, Complete { path: str, at: Pos }, Define, Peek, CallRoot { path: str, at: Pos }, Calls { id: u64, incoming: bool }, Hover { path: str, at: Pos }, Declared { path: str, at: Pos }, Refer(str), Rename, InlayHints { path: str, start_line: u64, end_line: u64 }, WorkspaceSymbols(str), ExecuteCommand(str) }
+pub enum Asked { Initialize, Complete { path: str, at: Pos }, Define, Peek, CallRoot { path: str, at: Pos }, Calls { id: u64, incoming: bool }, Hover { path: str, at: Pos }, Declared { path: str, at: Pos }, Refer(str), Rename, InlayHints { path: str, start_line: u64, end_line: u64 }, WorkspaceSymbols(str), ExecuteCommand(str), CodeLenses(str) }
 
 /// One inlay hint returned by `textDocument/inlayHint`, in `(line, utf16_col)` coordinates.
 @derive(Eq, Show)
@@ -85,6 +94,7 @@ pub enum Event {
     Progress { token: str, kind: ProgressKind, title: str, message: str, percentage: Option<u64> }
     WorkspaceSymbols { query: str, symbols: Vec<WorkspaceSymbol> }
     CommandExecuted { command: str, result: str }
+    CodeLenses { uri: str, lenses: Vec<CodeLens> }
     Refused(str)
     Reply(str)
 }
@@ -438,6 +448,14 @@ pub fn Client.execute_command(mut s: Client, command: str, arguments_json: str) 
     s.post("{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"workspace/executeCommand\",\"params\":{\"command\":${quote(command)}$args}}")
 }
 
+/// Requests code lenses for `uri` via `textDocument/codeLens`.
+pub fn Client.code_lenses(mut s: Client, uri: str) {
+    let doc_uri = if uri.starts_with("file://") { uri.clone() } else { uri_of(uri) }
+    s.waiting.retain { w => !(w.1 is .CodeLenses(u) && u == doc_uri) }
+    let id = s.ask(.CodeLenses(doc_uri.clone()))
+    s.post("{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"textDocument/codeLens\",\"params\":{\"textDocument\":{\"uri\":${quote(doc_uri)}}}}")
+}
+
 /// Non-blocking poll of stdout; pushes decoded [[Event]]s into `heard`. Returns `false` if the server exited.
 pub fn Client.poll(mut s: Client, mut heard: Vec<Event>) -> bool {
     loop {
@@ -628,8 +646,31 @@ pub fn understand(v: std.json.Value, asked: Option<Asked>) -> Option<Event> {
             .Some(.WorkspaceSymbols { query: query.clone(), symbols })
         }
         .ExecuteCommand(command) => .Some(.CommandExecuted { command: command.clone(), result: result.encode() })
+        .CodeLenses(uri) => {
+            let lenses: Vec<CodeLens> = []
+            if result.is_array() {
+                for i in 0..lesser(result.len(), 2000) {
+                    if result.at_view(i) is .Some(it) && read_code_lens(it) is .Some(lens) { lenses.push(move lens) }
+                }
+            }
+            .Some(.CodeLenses { uri: uri.clone(), lenses })
+        }
         .Initialize => .None
     }
+}
+
+priv fn read_code_lens(v: std.json.Value) -> Option<CodeLens> {
+    let .Some(r) = v.get_view("range") else { return .None }
+    let line = position(r, "start").0
+    let .Some(cmd) = v.get_view("command") else { return .None }
+    let title = field_str(cmd, "title")
+    let command = field_str(cmd, "command")
+    if title.is_empty() && command.is_empty() { return .None }
+    let arguments_json = match cmd.get_view("arguments") {
+        .Some(a) => if a.is_array() { a.encode() } else { "" }
+        .None => ""
+    }
+    .Some(CodeLens { line, title, command, arguments_json })
 }
 
 priv fn progress_token(v: std.json.Value) -> str {

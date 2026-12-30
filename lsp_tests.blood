@@ -106,3 +106,20 @@ test "understand decodes workspace/executeCommand results and errors" {
     let err = (try std.json.Value.parse(r#"{"id":16,"error":{"code":-32601,"message":"unknown command"}}"#)).ok() ?? .Null
     assert understand(err, .Some(.ExecuteCommand("langserve.bad"))) == .Some(.Refused("unknown command"))
 }
+
+test "understand decodes textDocument/codeLens responses for test and benchmark lenses" {
+    let raw = r#"{"id":21,"result":[{"range":{"start":{"line":4,"character":0},"end":{"line":4,"character":15}},"command":{"title":"Run Test","command":"langserve.runTest","arguments":["file:///a_test.go","TestAdd"]}},{"range":{"start":{"line":4,"character":0},"end":{"line":4,"character":15}},"command":{"title":"Debug Test","command":"langserve.debugTest","arguments":["file:///a_test.go","TestAdd"]}},{"range":{"start":{"line":12,"character":0},"end":{"line":12,"character":20}},"command":{"title":"Run Benchmark","command":"langserve.runBench","arguments":["file:///a_test.go","BenchmarkAdd"]}},{"range":{"start":{"line":20,"character":0},"end":{"line":20,"character":10}}}]}"#
+    let v = (try std.json.Value.parse(raw)).ok() ?? .Null
+    let got = understand(v, .Some(.CodeLenses("file:///a_test.go")))
+    assert got == .Some(.CodeLenses {
+        uri: "file:///a_test.go",
+        lenses: [
+            CodeLens { line: 4, title: "Run Test", command: "langserve.runTest", arguments_json: r#"["file:///a_test.go","TestAdd"]"# },
+            CodeLens { line: 4, title: "Debug Test", command: "langserve.debugTest", arguments_json: r#"["file:///a_test.go","TestAdd"]"# },
+            CodeLens { line: 12, title: "Run Benchmark", command: "langserve.runBench", arguments_json: r#"["file:///a_test.go","BenchmarkAdd"]"# },
+        ],
+    })
+
+    let empty = (try std.json.Value.parse(r#"{"id":22,"result":null}"#)).ok() ?? .Null
+    assert understand(empty, .Some(.CodeLenses("file:///empty.go"))) == .Some(.CodeLenses { uri: "file:///empty.go", lenses: [] })
+}
