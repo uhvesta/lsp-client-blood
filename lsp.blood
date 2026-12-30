@@ -476,7 +476,7 @@ pub fn Client.refer(mut s: Client, name: str, path: str, line: u64, unit: u64) {
 pub fn Client.rename(mut s: Client, path: str, line: u64, unit: u64, to: str) {
     let versions: Vec<(str, i64)> = []
     let doc_ver: i64 = -1
-    for (p, sent) in s.sent {
+    s.sent.for_each { p, sent =>
         let v = sent.version.to_i64()
         if p == path { doc_ver = v }
         versions.push((p.clone(), v))
