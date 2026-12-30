@@ -19,6 +19,19 @@ pub struct CompletionItem { pub label: str, pub detail: str = "", pub kind: Symb
 @derive(Copy, Eq, Show)
 pub enum ProgressKind { Begin, Report, End }
 
+/// LSP `FileChangeType` for `workspace/didChangeWatchedFiles` (`Created = 1`, `Changed = 2`, `Deleted = 3`).
+@derive(Copy, Eq, Show)
+pub enum FileChangeType { Created, Changed, Deleted }
+
+pub fn FileChangeType.code(t: FileChangeType) -> u8 {
+    match t { .Created => 1, .Changed => 2, .Deleted => 3 }
+}
+
+/// One watched-file event for `workspace/didChangeWatchedFiles`.
+/// `uri` may be a `file://` URI or an absolute POSIX path (encoded via [[uri_of]]).
+@derive(Eq, Show)
+pub struct FileEvent { pub uri: str, pub kind: FileChangeType }
+
 /// One symbol returned by `workspace/symbol` (`SymbolInformation` or `WorkspaceSymbol`),
 /// with `from`/`to` in `(line, utf16_col)` coordinates.
 @derive(Eq, Show)
@@ -267,7 +280,7 @@ pub fn Client.start_with_options(key: str, name: str, cmd: std.sys.Command, root
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true })?
     let s = Client { key: key.clone(), name: name.clone(), child, inbox: std.bytes.Bytes.new(), sent: Map.new(), near: near.clone() }
     let uri = quote(uri_of(root))
-    let caps = r#"{"textDocument":{"synchronization":{"didSave":true},"publishDiagnostics":{},"completion":{"completionItem":{"snippetSupport":false}},"definition":{},"references":{},"hover":{"contentFormat":["markdown","plaintext"]},"callHierarchy":{},"rename":{},"inlayHint":{}},"workspace":{"workspaceEdit":{"documentChanges":true},"configuration":true,"workspaceFolders":true,"inlayHint":{"refreshSupport":true}},"window":{"workDoneProgress":true}}"#
+    let caps = r#"{"textDocument":{"synchronization":{"didSave":true},"publishDiagnostics":{},"completion":{"completionItem":{"snippetSupport":false}},"definition":{},"references":{},"hover":{"contentFormat":["markdown","plaintext"]},"callHierarchy":{},"rename":{},"inlayHint":{}},"workspace":{"workspaceEdit":{"documentChanges":true},"configuration":true,"workspaceFolders":true,"didChangeWatchedFiles":{"dynamicRegistration":true},"inlayHint":{"refreshSupport":true}},"window":{"workDoneProgress":true}}"#
     let opts = if init_options.is_empty() { "" } else { ",\"initializationOptions\":$init_options" }
     let params = "{\"processId\":null,\"rootUri\":$uri,\"workspaceFolders\":[{\"uri\":$uri,\"name\":\"project\"}],\"capabilities\":$caps$opts}"
     let id = s.ask(.Initialize)
@@ -431,6 +444,22 @@ pub fn Client.inlay_hints(mut s: Client, path: str, start_line: u64, end_line: u
 /// Sends a `workspace/didChangeConfiguration` notification with a raw JSON `settings` object.
 pub fn Client.did_change_config(mut s: Client, settings_json: str) {
     s.post("{\"jsonrpc\":\"2.0\",\"method\":\"workspace/didChangeConfiguration\",\"params\":{\"settings\":$settings_json}}")
+}
+
+/// Encodes a `workspace/didChangeWatchedFiles` notification for `events`, or `.None` when empty.
+pub fn encode_watched_files(events: Vec<FileEvent>) -> Option<str> {
+    if events.is_empty() { return .None }
+    let parts = Vec.with_capacity<str>(events.len())
+    for e in events {
+        let doc_uri = if e.uri.starts_with("file://") { e.uri.clone() } else { uri_of(e.uri) }
+        parts.push("{\"uri\":${quote(doc_uri)},\"type\":${e.kind.code()}}")
+    }
+    .Some("{\"jsonrpc\":\"2.0\",\"method\":\"workspace/didChangeWatchedFiles\",\"params\":{\"changes\":[${std.text.join(parts, ",")}]}}")
+}
+
+/// Sends a `workspace/didChangeWatchedFiles` notification for `events` (no-op when empty).
+pub fn Client.did_change_watched_files(mut s: Client, events: Vec<FileEvent>) {
+    if encode_watched_files(events) is .Some(body) { s.post(body) }
 }
 
 /// Requests workspace symbols matching `query` via `workspace/symbol`.

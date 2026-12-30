@@ -123,3 +123,19 @@ test "understand decodes textDocument/codeLens responses for test and benchmark 
     let empty = (try std.json.Value.parse(r#"{"id":22,"result":null}"#)).ok() ?? .Null
     assert understand(empty, .Some(.CodeLenses("file:///empty.go"))) == .Some(.CodeLenses { uri: "file:///empty.go", lenses: [] })
 }
+
+test "encode_watched_files encodes Created/Changed/Deleted events and skips empty lists" {
+    assert encode_watched_files([]) is .None
+
+    let events: Vec<FileEvent> = [
+        FileEvent { uri: "/Users/dev/my project/new.go", kind: .Created },
+        FileEvent { uri: "file:///Users/dev/main.go", kind: .Changed },
+        FileEvent { uri: "/Users/dev/old.go", kind: .Deleted },
+    ]
+    let .Some(raw) = encode_watched_files(events) else { assert false; return }
+    assert raw == r#"{"jsonrpc":"2.0","method":"workspace/didChangeWatchedFiles","params":{"changes":[{"uri":"file:///Users/dev/my%20project/new.go","type":1},{"uri":"file:///Users/dev/main.go","type":2},{"uri":"file:///Users/dev/old.go","type":3}]}}"#
+
+    // Server dynamic registration for workspace/didChangeWatchedFiles receives a null result reply.
+    let reg = (try std.json.Value.parse(r#"{"jsonrpc":"2.0","id":"watch","method":"client/registerCapability","params":{"registrations":[{"id":"watch","method":"workspace/didChangeWatchedFiles"}]}}"#)).ok() ?? .Null
+    assert understand(reg, .None) == .Some(.Reply(r#"{"jsonrpc":"2.0","id":"watch","result":null}"#))
+}
