@@ -43,7 +43,7 @@ test "understand decodes initialize, diagnostics, workspace edits, and configura
     assert understand(cfg, .None) == .Some(.Reply(r#"{"jsonrpc":"2.0","id":7,"result":[null,null]}"#))
 
     let ren = (try std.json.Value.parse(r#"{"id":3,"result":{"changes":{"file:///x.go":[{"range":{"start":{"line":1,"character":2},"end":{"line":1,"character":5}},"newText":"new"}]}}}"#)).ok() ?? .Null
-    assert understand(ren, .Some(.Rename)) == .Some(.Edits([FileEdit { at: Place { path: "/x.go", from: (1, 2), to: (1, 5) }, text: "new" }]))
+    assert understand(ren, .Some(.Rename {})) == .Some(.Edits([FileEdit { at: Place { path: "/x.go", from: (1, 2), to: (1, 5) }, text: "new" }]))
 }
 
 test "incremental_change builds exact middle and end-of-file line ranges" {
@@ -146,4 +146,66 @@ test "encode_watched_files encodes Created/Changed/Deleted events and skips empt
 test "encode_did_close encodes POSIX paths and file URIs" {
     assert encode_did_close("/Users/dev/my project/a.go") == r#"{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":"file:///Users/dev/my%20project/a.go"}}}"#
     assert encode_did_close("file:///Users/dev/a.go") == r#"{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":"file:///Users/dev/a.go"}}}"#
+}
+
+test "understand preserves textDocument.version and base_version on rename replies" {
+    let doc_changes = (try std.json.Value.parse(r#"{"id":31,"result":{"documentChanges":[{"textDocument":{"uri":"file:///a.blood","version":4},"edits":[{"range":{"start":{"line":2,"character":4},"end":{"line":2,"character":7}},"newText":"renamed"}]},{"textDocument":{"uri":"file:///b.blood","version":null},"edits":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":3}},"newText":"renamed"}]},{"textDocument":{"uri":"file:///c.blood","version":0},"edits":[{"range":{"start":{"line":5,"character":1},"end":{"line":5,"character":4}},"newText":"renamed"}]}]}}"#)).ok() ?? .Null
+    let asked = Asked.Rename { path: "/a.blood", version: 4, versions: [("/a.blood", 4), ("/b.blood", 2)] }
+    assert understand(doc_changes, .Some(asked)) == .Some(.Edits([
+        FileEdit { at: Place { path: "/a.blood", from: (2, 4), to: (2, 7) }, text: "renamed", version: .Some(4), base_version: 4 },
+        FileEdit { at: Place { path: "/b.blood", from: (0, 0), to: (0, 3) }, text: "renamed", version: .None, base_version: 2 },
+        FileEdit { at: Place { path: "/c.blood", from: (5, 1), to: (5, 4) }, text: "renamed", version: .Some(0), base_version: -1 },
+    ]))
+
+    let map_changes = (try std.json.Value.parse(r#"{"id":32,"result":{"changes":{"file:///a.blood":[{"range":{"start":{"line":1,"character":0},"end":{"line":1,"character":3}},"newText":"bar"}]}}}"#)).ok() ?? .Null
+    assert understand(map_changes, .Some(.Rename { path: "/a.blood", version: 7 })) == .Some(.Edits([
+        FileEdit { at: Place { path: "/a.blood", from: (1, 0), to: (1, 3) }, text: "bar", version: .None, base_version: 7 },
+    ]))
+
+    let err = (try std.json.Value.parse(r#"{"id":33,"error":{"code":-32602,"message":"cannot rename"}}"#)).ok() ?? .Null
+    assert understand(err, .Some(.Rename { path: "/a.blood", version: 7 })) == .Some(.Refused("cannot rename"))
+}
+
+test "understand preserves textEdit.range and InsertReplaceEdit ranges on completion items" {
+    let raw = r#"{"id":41,"result":{"items":[{"label":"println","kind":3,"detail":"fn(str)","textEdit":{"range":{"start":{"line":3,"character":4},"end":{"line":3,"character":12}},"newText":"println"}},{"label":"printf","kind":3,"textEdit":{"newText":"printf","insert":{"start":{"line":3,"character":4},"end":{"line":3,"character":9}},"replace":{"start":{"line":3,"character":4},"end":{"line":3,"character":12}}}},{"label":"print_only","kind":3,"textEdit":{"newText":"print_only","insert":{"start":{"line":3,"character":4},"end":{"line":3,"character":8}}}},{"label":"plain","kind":14}]}}"#
+    let v = (try std.json.Value.parse(raw)).ok() ?? .Null
+    let at = Pos { line: 3, col: 9 }
+    assert understand(v, .Some(.Complete { path: "/main.blood", at })) == .Some(.Completed {
+        path: "/main.blood",
+        at,
+        items: [
+            CompletionItem {
+                label: "println",
+                detail: "fn(str)",
+                kind: .Function,
+                insert: "println",
+                sort: "println",
+                edit_range: .Some(Range { start: Pos { line: 3, col: 4 }, end: Pos { line: 3, col: 12 } }),
+            },
+            CompletionItem {
+                label: "printf",
+                detail: "",
+                kind: .Function,
+                insert: "printf",
+                sort: "printf",
+                edit_range: .Some(Range { start: Pos { line: 3, col: 4 }, end: Pos { line: 3, col: 12 } }),
+            },
+            CompletionItem {
+                label: "print_only",
+                detail: "",
+                kind: .Function,
+                insert: "print_only",
+                sort: "print_only",
+                edit_range: .Some(Range { start: Pos { line: 3, col: 4 }, end: Pos { line: 3, col: 8 } }),
+            },
+            CompletionItem {
+                label: "plain",
+                detail: "",
+                kind: .Keyword,
+                insert: "plain",
+                sort: "plain",
+                edit_range: .None,
+            },
+        ],
+    })
 }
